@@ -4294,3 +4294,224 @@ mod shuttle_tests {
         );
     }
 }
+
+fn root_page_lookup_owners(store: &crate::MvStore) -> Vec<MVTableId> {
+    store
+        .table_id_to_rootpage
+        .iter()
+        .map(|entry| *entry.key())
+        .collect()
+}
+
+/// The indexed root-page lookup agrees with the full scan it replaced for every page and
+/// snapshot, through allocation, page reuse, retirement, removal and GC.
+#[test]
+fn mvcc_root_page_lookup_matches_scan_reference() {
+    use crate::mvcc::database::WalPos;
+    use rand::Rng;
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let mut rng = ChaCha8Rng::seed_from_u64(7686);
+    let mut next_id = -1_000i64;
+    for _ in 0..3_000 {
+        let page = rng.random_range(2..=120u64);
+        match rng.random_range(0..10u32) {
+            0..=4 => {
+                let id = MVTableId::from(next_id);
+                next_id -= 1;
+                store.record_rootpage_alloc(id, page, rng.random_range(0..500u64), WalPos::ORIGIN);
+            }
+            5..=7 => {
+                let owners = root_page_lookup_owners(store);
+                let id = owners[rng.random_range(0..owners.len())];
+                store.retire_rootpage(id, rng.random_range(0..1_000u64));
+            }
+            8 => {
+                store.gc_rootpage_entries(rng.random_range(0..1_000u64));
+            }
+            _ => {
+                let owners = root_page_lookup_owners(store);
+                let id = owners[rng.random_range(0..owners.len())];
+                store.remove_table_id_to_rootpage(&id);
+            }
+        }
+        for _ in 0..8 {
+            let page = rng.random_range(1..=121i64);
+            let ts = if rng.random_bool(0.2) {
+                u64::MAX
+            } else {
+                rng.random_range(0..1_000u64)
+            };
+            assert_eq!(
+                store.try_get_table_id_from_root_page_at(page, ts),
+                store.scan_reference_table_id_from_root_page_at(page, ts),
+                "page {page} ts {ts}"
+            );
+        }
+    }
+}
+
+/// A lookup that misses a live owner panics in the non-passive path, so the reverse index must
+/// never lag the forward map as seen by a concurrent reader. Readers resolve pages whose
+/// bindings stay live throughout while a writer allocates, re-roots, retires, removes and GCs
+/// other bindings (including retired co-owners of the readers' pages) and re-inserts the live
+/// bindings in place. A plain stress loop: the skiplist's atomics are not shuttle-instrumented.
+#[test]
+fn mvcc_root_page_lookup_never_misses_live_owner_under_concurrent_writes() {
+    use crate::mvcc::database::WalPos;
+    use rand::Rng;
+    use std::time::{Duration, Instant};
+
+    let db = MvccTestDb::new();
+    let store = db.mvcc_store;
+    let live: Vec<(MVTableId, u64)> = (0..100i64)
+        .map(|i| (MVTableId::from(-2_000 - i), 2 + i as u64))
+        .collect();
+    for &(id, page) in &live {
+        store.record_rootpage_alloc(id, page, 1, WalPos::ORIGIN);
+    }
+    let live = Arc::new(live);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let store = store.clone();
+            let live = live.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut lookups = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for &(id, page) in live.iter() {
+                        assert_eq!(
+                            store.try_get_table_id_from_root_page_at(page as i64, u64::MAX),
+                            Some(id),
+                            "live owner of page {page} missed"
+                        );
+                        lookups += 1;
+                    }
+                }
+                lookups
+            })
+        })
+        .collect();
+
+    let writer = {
+        let store = store.clone();
+        let live = live.clone();
+        std::thread::spawn(move || {
+            let mut rng = ChaCha8Rng::seed_from_u64(7686);
+            let mut next_id = -10_000i64;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut ops = 0u64;
+            while Instant::now() < deadline {
+                let id = MVTableId::from(next_id);
+                next_id -= 1;
+                let page = rng.random_range(102..=140u64);
+                store.record_rootpage_alloc(id, page, 2, WalPos::ORIGIN);
+                // Re-root the churn binding onto another non-live page.
+                let mut entry = *store.table_id_to_rootpage.get(&id).unwrap().value();
+                entry.root_page = Some(rng.random_range(102..=140u64));
+                store.table_id_to_rootpage.insert(id, entry);
+                // A retired co-owner of a live page: invisible at the readers' snapshot.
+                let (_, live_page) = live[rng.random_range(0..live.len())];
+                let ghost = MVTableId::from(next_id);
+                next_id -= 1;
+                store.table_id_to_rootpage.insert(
+                    ghost,
+                    RootEntry {
+                        root_page: Some(live_page),
+                        begin: 0,
+                        end: 3,
+                        materialized_at: WalPos::ORIGIN,
+                    },
+                );
+                // Re-insert a live binding in place.
+                let (live_id, _) = live[rng.random_range(0..live.len())];
+                let current = *store.table_id_to_rootpage.get(&live_id).unwrap().value();
+                store.table_id_to_rootpage.insert(live_id, current);
+                store.publish_rootpage_visible(live_id, WalPos::ORIGIN);
+                match rng.random_range(0..3u32) {
+                    0 => store.remove_table_id_to_rootpage(&id),
+                    1 => store.retire_rootpage(id, 3),
+                    _ => {}
+                }
+                if rng.random_bool(0.5) {
+                    store.remove_table_id_to_rootpage(&ghost);
+                }
+                if ops % 64 == 0 {
+                    store.gc_rootpage_entries(4);
+                }
+                ops += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+            ops
+        })
+    };
+
+    let ops = writer.join().unwrap();
+    let lookups: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+    assert!(ops > 0 && lookups > 0);
+    for &(id, page) in live.iter() {
+        assert_eq!(store.get_table_id_from_root_page(page as i64), id);
+    }
+}
+
+/// Cursor-open root lookup cost at a production-sized schema (1,022 bindings including
+/// sqlite_schema, plus 20 retired owners of reused pages): indexed lookup against the scan.
+/// Run: `cargo test -p turso_core --release --lib mvcc_root_page_lookup_microbenchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "microbenchmark"]
+fn mvcc_root_page_lookup_microbenchmark() {
+    use crate::mvcc::database::WalPos;
+    use rand::Rng;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const LIVE: u64 = 1_021;
+    const CALLS: usize = 1_000_000;
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    for i in 0..LIVE {
+        store.record_rootpage_alloc(
+            MVTableId::from(-10_000 - i as i64),
+            2 + i,
+            1,
+            WalPos::ORIGIN,
+        );
+    }
+    for i in 0..20u64 {
+        store.table_id_to_rootpage.insert(
+            MVTableId::from(-20_000 - i as i64),
+            RootEntry {
+                root_page: Some(2 + i * 50),
+                begin: 0,
+                end: 1,
+                materialized_at: WalPos::ORIGIN,
+            },
+        );
+    }
+    let bindings = root_page_lookup_owners(store).len();
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let pages: Vec<i64> = (0..CALLS)
+        .map(|_| rng.random_range(2..=(1 + LIVE as i64)))
+        .collect();
+    let ts = 1_000u64;
+
+    let started = Instant::now();
+    for &page in &pages {
+        black_box(store.try_get_table_id_from_root_page_at(black_box(page), ts));
+    }
+    let indexed = started.elapsed().as_nanos() as f64 / CALLS as f64;
+
+    let scan_calls = CALLS / 100;
+    let started = Instant::now();
+    for &page in &pages[..scan_calls] {
+        black_box(store.scan_reference_table_id_from_root_page_at(black_box(page), ts));
+    }
+    let scan = started.elapsed().as_nanos() as f64 / scan_calls as f64;
+
+    println!(
+        "root-page lookup over {bindings} bindings: scan {scan:.0} ns/call ({scan_calls} calls), indexed {indexed:.0} ns/call ({CALLS} calls), {:.0}x",
+        scan / indexed
+    );
+}

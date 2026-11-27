@@ -74,6 +74,9 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
+mod root_map;
+pub use root_map::RootMap;
+
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
     parse_ops_from_plaintext, LogSerializer, LOG_RECORD_PREFIX_SIZE,
@@ -4746,7 +4749,8 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// been checkpointed yet have no real root page assigned yet.
     ///
     /// Versioned root bindings; passive checkpoints update these at publish, not during collection.
-    pub table_id_to_rootpage: SkipMap<MVTableId, RootEntry, BasicComparator, A>,
+    /// Indexed by root page as well, so cursor opens resolve a page without a scan.
+    pub table_id_to_rootpage: RootMap<A>,
     /// Unlike table rows which are stored in a single map, we have a separate map for every index
     /// because operations like last() on an index are much easier when we don't have to take the
     /// table identifier into account.
@@ -4989,7 +4993,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         experimental_mvcc_passive_checkpoint: bool,
     ) -> Result<Self> {
         let logical_log_alloc = DynAllocator::new(alloc.clone());
-        let table_id_to_rootpage = SkipMap::new_in(alloc.clone());
+        let table_id_to_rootpage = RootMap::new_in(alloc.clone());
         // table id 1 / root page 1 is always sqlite_schema.
         table_id_to_rootpage.try_insert(SQLITE_SCHEMA_MVCC_TABLE_ID, RootEntry::live(Some(1)))?;
         Ok(Self {
@@ -5081,6 +5085,30 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Option<MVTableId> {
         if root_page < 0 {
             // Not checkpointed table - table ID and root_page are both the same negative value
+            return Some(root_page.into());
+        }
+        let root_page = root_page as u64;
+        self.table_id_to_rootpage
+            .owners_of(root_page)
+            .filter_map(|table_id| {
+                let entry = self.table_id_to_rootpage.get(&table_id)?;
+                let e = entry.value();
+                (e.root_page == Some(root_page) && (e.is_live() || snapshot_ts < e.end))
+                    .then_some((table_id, e.end))
+            })
+            .min_by_key(|&(_, end)| end)
+            .map(|(table_id, _)| table_id)
+    }
+
+    /// The full-scan form of [`Self::try_get_table_id_from_root_page_at`], kept as the reference
+    /// the indexed lookup is tested and benchmarked against.
+    #[cfg(test)]
+    pub(crate) fn scan_reference_table_id_from_root_page_at(
+        &self,
+        root_page: i64,
+        snapshot_ts: u64,
+    ) -> Option<MVTableId> {
+        if root_page < 0 {
             return Some(root_page.into());
         }
         let root_page = root_page as u64;
