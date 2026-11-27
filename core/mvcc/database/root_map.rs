@@ -9,7 +9,7 @@
 use super::{MVTableId, RootEntry};
 use crate::alloc::{ConcurrentAllocator, TryReserveError};
 use crate::skiplist::comparator::BasicComparator;
-use crate::skiplist::map::{Entry, Iter};
+use crate::skiplist::map::Entry;
 use crate::skiplist::SkipMap;
 use std::fmt;
 
@@ -31,6 +31,21 @@ pub struct RootMap<A: ConcurrentAllocator> {
     by_root: SkipMap<(u64, MVTableId), (), BasicComparator, A>,
 }
 
+/// A read-only view of one forward binding. The skiplist's own `Entry` can remove itself, which
+/// would drop the binding without its reverse pair; this wrapper exposes only the key and value so
+/// every removal goes through [`RootMap::remove`] or [`RootMap::clear`].
+pub struct RootRef<'a, A: ConcurrentAllocator>(Entry<'a, MVTableId, RootEntry, BasicComparator, A>);
+
+impl<'a, A: ConcurrentAllocator> RootRef<'a, A> {
+    pub fn key(&self) -> &'a MVTableId {
+        self.0.key()
+    }
+
+    pub fn value(&self) -> &'a RootEntry {
+        self.0.value()
+    }
+}
+
 impl<A: ConcurrentAllocator> fmt::Debug for RootMap<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RootMap")
@@ -47,15 +62,12 @@ impl<A: ConcurrentAllocator> RootMap<A> {
         }
     }
 
-    pub fn get(
-        &self,
-        table_id: &MVTableId,
-    ) -> Option<Entry<'_, MVTableId, RootEntry, BasicComparator, A>> {
-        self.by_id.get(table_id)
+    pub fn get(&self, table_id: &MVTableId) -> Option<RootRef<'_, A>> {
+        self.by_id.get(table_id).map(RootRef)
     }
 
-    pub fn iter(&self) -> Iter<'_, MVTableId, RootEntry, BasicComparator, A> {
-        self.by_id.iter()
+    pub fn iter(&self) -> impl Iterator<Item = RootRef<'_, A>> + '_ {
+        self.by_id.iter().map(RootRef)
     }
 
     /// Table ids that may bind `root_page`, in ascending id order. A superset of the true
