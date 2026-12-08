@@ -1392,11 +1392,18 @@ impl Statement {
         let Some(pending) = self.state.sequence_inner_tx_pending.take() else {
             return;
         };
+        // Drop any in-flight CommitStateMachine first so its Drop hook runs
+        // `release_group_claim` and `cleanup_dropped_commit` (handling
+        // `log_appended` and `abandon_if_issued` before deciding whether the
+        // inner tx may be rolled back).
+        self.state.sequence_inner_commit = None;
         let conn = self.program.connection.clone();
         let Some(mv_store) = conn.mv_store_for_db(pending.db) else {
             return;
         };
-        if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
+        if !mv_store.is_tx_abandoned(pending.inner_tx_id)
+            && mv_store.is_tx_rollbackable(pending.inner_tx_id)
+        {
             mv_store.rollback_tx(pending.inner_tx_id, self.pager.clone(), &conn, pending.db);
         }
         conn.set_mv_tx_for_db(pending.db, pending.saved_outer);
@@ -1411,9 +1418,6 @@ impl Statement {
         if pending.saved_outer.is_some() {
             conn.auto_commit.store(false, Ordering::SeqCst);
         }
-        // The commit-state-machine, if any was in flight, is now dead:
-        // the inner tx it was committing is gone.
-        self.state.sequence_inner_commit = None;
     }
 
     pub fn reset_best_effort(&mut self) {

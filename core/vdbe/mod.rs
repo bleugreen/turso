@@ -2703,7 +2703,9 @@ impl Program {
             .expect("the caller checked the completion slot");
         if !io.finished() {
             io.set_waker(waker);
-            return Some(ProgramStep::IO);
+            if !io.finished() {
+                return Some(ProgramStep::IO);
+            }
         }
         if let Some(err) = io.get_error() {
             if pager.is_checkpointing() {

@@ -391,10 +391,23 @@ impl Completion {
     }
 
     pub fn set_waker(&self, waker: &Waker) {
-        if self.finished() || self.inner.is_none() {
+        let Some(inner) = &self.inner else {
+            waker.wake_by_ref();
+            return;
+        };
+        if self.finished() {
+            waker.wake_by_ref();
+            return;
+        }
+        // Re-check `finished()` while holding the context mutex so this cannot
+        // lose a wakeup to a concurrent `callback()`, which publishes
+        // `inner.result` before acquiring the same mutex to call `wake()`.
+        let mut ctx = inner.context.inner.lock();
+        if self.finished() {
+            drop(ctx);
             waker.wake_by_ref();
         } else {
-            self.get_inner().context.set_waker(waker);
+            ctx.set_waker(waker);
         }
     }
 
@@ -1291,5 +1304,43 @@ mod tests {
         // Callback should only be called once
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
         assert!(c.failed());
+    }
+
+    #[test]
+    fn test_completion_set_waker_never_loses_wakeup_on_concurrent_complete() {
+        use crate::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Wake;
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Hammer the concurrent race between `set_waker` and `complete(0)` on
+        // `Completion::new_wait()`. Every single round must wake the flag.
+        for _ in 0..2_000 {
+            let c = Completion::new_wait();
+            let c2 = c.clone();
+            let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(flag.clone());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b2 = barrier.clone();
+            let t = std::thread::spawn(move || {
+                b2.wait();
+                c2.complete(0);
+            });
+            barrier.wait();
+            c.set_waker(&waker);
+            t.join().unwrap();
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "lost wakeup between set_waker and concurrent complete"
+            );
+        }
     }
 }
