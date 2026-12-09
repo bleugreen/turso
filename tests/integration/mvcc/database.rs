@@ -1038,7 +1038,8 @@ fn abandoned_committed_writer_notifies_dependents() {
             let reader_id = reader.get_mv_tx().map(|(tx_id, _)| tx_id).unwrap();
             assert_eq!(store.tx_snapshot(reader_id).unwrap().commit_dep_count, 1);
             let mut reader_commit = reader.prepare("COMMIT").unwrap();
-            assert!(matches!(reader_commit.step().unwrap(), StepResult::Yield));
+            // WaitForDependencies parks on a wait completion, which surfaces as IO.
+            assert!(matches!(reader_commit.step().unwrap(), StepResult::IO));
 
             if n_rows == 1 {
                 writer.set_yield_injector(Some(FixedYieldInjector::new([
@@ -1388,7 +1389,7 @@ fn connect_async_yields_instead_of_spinning_on_preparing_commit_dependency() {
     // While the writer is parked, connect_async must keep handing the wait
     // back instead of completing or spinning. (`connect()` never returns here.)
     let mut state = turso_core::ConnectAsyncState::new();
-    let mut yielded = false;
+    let mut parked_wait = None;
     for _ in 0..1_000 {
         match database
             .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
@@ -1398,15 +1399,17 @@ fn connect_async_yields_instead_of_spinning_on_preparing_commit_dependency() {
                 "connect must not complete while the commit its stats scan depends on is parked"
             ),
             turso_core::IOResult::IO(io) => {
-                yielded |= io.is_explicit_yield();
+                if io.0.is_wait() {
+                    parked_wait = Some(io.0);
+                    break;
+                }
                 io.wait(database.io.as_ref()).unwrap();
             }
         }
     }
-    assert!(
-        yielded,
-        "the commit-dependency wait should surface as an explicit yield"
-    );
+    let parked_wait =
+        parked_wait.expect("the commit-dependency wait should surface as a wait completion");
+    assert!(!parked_wait.finished());
 
     // Let the parked commit finish. The dependency resolves and the same
     // connect state runs to completion with fresh stats.
@@ -1421,6 +1424,10 @@ fn connect_async_yields_instead_of_spinning_on_preparing_commit_dependency() {
             other => panic!("unexpected step result finishing ANALYZE: {other:?}"),
         }
     }
+    assert!(
+        parked_wait.finished(),
+        "finishing the parked commit must wake the WaitForDependencies completion"
+    );
     let conn = loop {
         match database
             .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
@@ -1472,7 +1479,7 @@ fn dropping_connect_async_state_mid_wait_does_not_block() {
     writer.set_yield_injector(None);
 
     let mut state = turso_core::ConnectAsyncState::new();
-    let mut yielded = false;
+    let mut parked_wait = false;
     for _ in 0..100 {
         match database
             .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
@@ -1480,12 +1487,15 @@ fn dropping_connect_async_state_mid_wait_does_not_block() {
         {
             turso_core::IOResult::Done(_) => panic!("connect must wait for the parked commit"),
             turso_core::IOResult::IO(io) => {
-                yielded |= io.is_explicit_yield();
+                if io.0.is_wait() {
+                    parked_wait = true;
+                    break;
+                }
                 io.wait(database.io.as_ref()).unwrap();
             }
         }
     }
-    assert!(yielded);
+    assert!(parked_wait);
     // The abandonment under test. If it blocked, this test would hang.
     drop(state);
 

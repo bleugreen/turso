@@ -2107,10 +2107,10 @@ fn commit_write_after_preparing_delete(
     let tx_b = conn_b.get_mv_tx().unwrap().0;
     assert!(mvcc_store.tx_snapshot(tx_b).unwrap().begin_ts > a_end_ts);
     let mut commit_b = conn_b.prepare("COMMIT").unwrap();
-    // B's conflict check passes and B waits for A.
+    // B's conflict check passes and B parks on a wait completion until A ends.
     assert!(matches!(
         commit_b.step().unwrap(),
-        turso_core::StepResult::Yield
+        turso_core::StepResult::IO
     ));
     assert_eq!(mvcc_store.tx_snapshot(tx_b).unwrap().commit_dep_count, 1);
 

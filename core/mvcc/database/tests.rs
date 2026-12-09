@@ -1336,6 +1336,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
+        commit_dep_waiter: Mutex::new(None),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
@@ -2450,14 +2451,7 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
         }
     }
     writer_tx.state.store(TransactionState::Committed(end_ts));
-    for dep_tx_id in writer_tx.commit_dep_set.lock().drain() {
-        if let Some(dep_tx_entry) = mvcc_store.txs.get(&dep_tx_id) {
-            dep_tx_entry
-                .value()
-                .commit_dep_counter
-                .fetch_sub(1, Ordering::AcqRel);
-        }
-    }
+    mvcc_store.notify_committed_dependents(writer_tx);
 }
 
 /// Reads the given rows in a new transaction on a new connection.
@@ -2501,6 +2495,7 @@ fn transaction_display() {
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
+        commit_dep_waiter: Mutex::new(None),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
@@ -4514,4 +4509,130 @@ fn mvcc_root_page_lookup_microbenchmark() {
         "root-page lookup over {bindings} bindings: scan {scan:.0} ns/call ({scan_calls} calls), indexed {indexed:.0} ns/call ({CALLS} calls), {:.0}x",
         scan / indexed
     );
+}
+
+#[test]
+fn test_wait_for_dependencies_parks_on_wait_completion_and_wakes_on_resolution() {
+    let db = MvccTestDbNoConn::new();
+    let mv_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let writer_conn = db.connect();
+    let writer_tx_id = commit_dep_begin_preparing_writer(&mv_store, &writer_conn, "from_writer");
+
+    // The reader speculatively reads the Preparing row, registering a commit
+    // dependency on the writer, then starts its own commit.
+    let reader_conn = db.connect();
+    let reader_tx_id = mv_store.begin_tx(reader_conn.pager.load().clone()).unwrap();
+    assert_eq!(
+        mv_store.read(reader_tx_id, &commit_dep_row_id(1)).unwrap(),
+        Some(commit_dep_row(1, "from_writer"))
+    );
+    mv_store
+        .insert(reader_tx_id, commit_dep_row(2, "from_reader"))
+        .unwrap();
+
+    let mut reader_commit = mv_store
+        .commit_tx(reader_tx_id, &reader_conn, crate::MAIN_DB_ID)
+        .unwrap();
+    let wait_completion = match reader_commit.step(&mv_store).unwrap() {
+        IOResult::IO(io) => io.0,
+        IOResult::Done(()) => panic!("expected WaitForDependencies to park"),
+    };
+    assert!(
+        wait_completion.is_wait(),
+        "WaitForDependencies must return a wait completion rather than busy-spinning on new_yield()"
+    );
+    assert!(!wait_completion.finished());
+
+    // Resolving the dependency wakes the parked completion immediately.
+    commit_dep_finish_writer_commit(&mv_store, writer_tx_id);
+    assert!(
+        wait_completion.finished(),
+        "notify_committed_dependents must complete the parked WaitForDependencies completion"
+    );
+
+    loop {
+        match reader_commit.step(&mv_store).unwrap() {
+            IOResult::Done(()) => break,
+            IOResult::IO(_) => {}
+        }
+    }
+    mv_store.remove_tx(writer_tx_id);
+}
+
+#[test]
+fn test_abandoned_group_waiter_notifies_committed_dependents() {
+    let db = MvccTestDbNoConn::new();
+    let mv_store = db.get_mvcc_store();
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    let conn_c = db.connect();
+    let tx_a = mv_store.begin_tx(conn_a.pager.load().clone()).unwrap();
+    mv_store.insert(tx_a, commit_dep_row(1, "a")).unwrap();
+    let tx_b = mv_store.begin_tx(conn_b.pager.load().clone()).unwrap();
+    mv_store.insert(tx_b, commit_dep_row(2, "b")).unwrap();
+
+    // Hold pager_commit_lock so both A and B enqueue into the group commit
+    // queue and enter Preparing without writing yet.
+    assert!(mv_store.commit_coordinator.pager_commit_lock.write());
+    let mut sm_a = mv_store
+        .commit_tx(tx_a, &conn_a, crate::MAIN_DB_ID)
+        .unwrap();
+    let mut sm_b = mv_store
+        .commit_tx(tx_b, &conn_b, crate::MAIN_DB_ID)
+        .unwrap();
+    assert!(matches!(sm_a.step(&mv_store).unwrap(), IOResult::IO(_)));
+    assert!(matches!(sm_b.step(&mv_store).unwrap(), IOResult::IO(_)));
+
+    // C speculatively reads B's Preparing row, putting C into B's commit_dep_set.
+    let tx_c = mv_store.begin_tx(conn_c.pager.load().clone()).unwrap();
+    assert_eq!(
+        mv_store.read(tx_c, &commit_dep_row_id(2)).unwrap(),
+        Some(commit_dep_row(2, "b"))
+    );
+    assert_eq!(
+        mv_store
+            .txs
+            .get(&tx_c)
+            .unwrap()
+            .value()
+            .commit_dep_counter
+            .load(Ordering::Acquire),
+        1
+    );
+
+    // Simulate leader A finishing an abandoned group waiter B: B was dropped
+    // after A issued its log_tx, so A runs `finish_abandoned_group_waiter(tx_b)`.
+    // Without the notification, `remove_tx(tx_b)` panics on a non-empty
+    // `commit_dep_set` and C is left waiting on a dependency nobody resolves.
+    mv_store.commit_coordinator.note_write_issued(tx_b);
+    drop(sm_b);
+    assert!(mv_store.commit_coordinator.is_abandoned(tx_b));
+    mv_store.commit_coordinator.clear_issued();
+    assert!(mv_store.commit_coordinator.take_abandoned(tx_b));
+    sm_a.inner_mut()
+        .finish_abandoned_group_waiter(&mv_store, tx_b)
+        .unwrap();
+    assert_eq!(
+        mv_store
+            .txs
+            .get(&tx_c)
+            .unwrap()
+            .value()
+            .commit_dep_counter
+            .load(Ordering::Acquire),
+        0,
+        "finish_abandoned_group_waiter must notify committed dependents"
+    );
+
+    mv_store.commit_coordinator.unlock_pager_commit_lock();
+    loop {
+        match sm_a.step(&mv_store).unwrap() {
+            IOResult::Done(()) => break,
+            IOResult::IO(_) => {}
+        }
+    }
+    commit_tx(mv_store.clone(), &conn_c, tx_c).unwrap();
 }

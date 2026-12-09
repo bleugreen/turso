@@ -1306,6 +1306,10 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// Hekaton Section 2.7: "CommitDepSet, that stores transaction IDs of the
     /// transactions that depend on T."
     commit_dep_set: Mutex<HashSet<TxID>>,
+    /// Wait completion parked by `CommitState::WaitForDependencies` while
+    /// `commit_dep_counter > 0`. Completed by `resolve_commit_dep` when the
+    /// counter drops to zero or `abort_now` is set.
+    commit_dep_waiter: Mutex<Option<Completion>>,
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
     holds_blocking_checkpoint_read: AtomicBool,
@@ -1371,9 +1375,37 @@ impl<A: RowVersionAllocator> Transaction<A> {
             log_appended: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
+            commit_dep_waiter: Mutex::new(None),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Park until all commit dependencies resolve or an abort is signaled.
+    /// Returns `None` if ready to proceed immediately (no dependencies left or
+    /// `abort_now` is already set); otherwise returns a wait completion that
+    /// [`Self::resolve_commit_dep`] completes once the counter reaches zero or
+    /// `abort_now` is set.
+    fn park_on_commit_deps(&self) -> Option<Completion> {
+        let mut waiter = self.commit_dep_waiter.lock();
+        if self.shared.abort_now.load(Ordering::Acquire)
+            || self.commit_dep_counter.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        Some(waiter.get_or_insert_with(Completion::new_wait).clone())
+    }
+
+    /// Decrement `commit_dep_counter` by one and wake any waiter parked in
+    /// `WaitForDependencies` when the counter reaches zero or `abort_now` is set.
+    fn resolve_commit_dep(&self) {
+        let prev = self.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 || self.shared.abort_now.load(Ordering::Acquire) {
+            let wake = self.commit_dep_waiter.lock().take();
+            if let Some(c) = wake {
+                c.complete(0);
+            }
         }
     }
 
@@ -2299,6 +2331,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+            mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
         }
@@ -3681,8 +3714,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // Hekaton Section 2.7: "A transaction cannot commit until this
                 // counter is zero." Deadlock impossible: edges always go from higher
                 // end_ts to lower end_ts, so the wait graph is acyclic.
-                if tx.commit_dep_counter.load(Ordering::Acquire) > 0 {
-                    return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
+                // Park on a wait completion woken by `resolve_commit_dep` instead
+                // of busy-spinning with `Completion::new_yield()`.
+                if let Some(wait) = tx.park_on_commit_deps() {
+                    return Ok(TransitionResult::Io(IOCompletions(wait)));
                 }
 
                 // Check abort_now AFTER counter reaches 0. Memory ordering:
@@ -7362,6 +7397,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         })
     }
 
+    pub fn is_tx_abandoned(&self, tx_id: TxID) -> bool {
+        self.commit_coordinator.is_abandoned(tx_id)
+    }
+
     /// Rolls back a transaction with the specified ID.
     ///
     /// This function rolls back a transaction with the specified `tx_id` by
@@ -7427,8 +7466,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         for dep_tx_id in dependents {
             if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                let dep_tx = dep_tx_entry.value();
-                dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
+                dep_tx_entry.value().resolve_commit_dep();
             }
         }
 
@@ -7620,10 +7658,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let dependents = std::mem::take(&mut *tx.commit_dep_set.lock());
         for dep_tx_id in dependents {
             if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                dep_tx_entry
-                    .value()
-                    .commit_dep_counter
-                    .fetch_sub(1, Ordering::AcqRel);
+                dep_tx_entry.value().resolve_commit_dep();
             }
         }
     }
