@@ -5,6 +5,7 @@ use super::{
 };
 use crate::alloc::StatementAllocationSite;
 use crate::namespace::NamespaceRef;
+use crate::vdbe::affinity::Affinity;
 use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
@@ -191,20 +192,20 @@ pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: 
     tcur
 }
 
-/// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
+/// Copy the parent-key registers into index order and apply the foreign-key comparison affinities.
 /// Returns the destination start register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
-    len: usize,
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
+    key_order: &[usize],
+    key_affinities: &[Affinity],
 ) -> usize {
+    let len = key_order.len();
     let dst = program.alloc_registers(len);
-    for i in 0..len {
+    for (i, &key_pos) in key_order.iter().enumerate() {
         program.emit_insn(Insn::Copy {
-            src_reg: src_start + i,
+            src_reg: src_start + key_pos,
             dst_reg: dst + i,
             extra_amount: 0,
         });
@@ -213,7 +214,12 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
+            // Applying the stored index column's REAL affinity here could
+            // round an integer key before comparison.
+            affinities: key_order
+                .iter()
+                .map(|&key_pos| key_affinities[key_pos].aff_mask())
+                .collect(),
         });
     }
     dst
@@ -1116,36 +1122,42 @@ fn emit_fk_parent_key_probe(
     Ok(())
 }
 
-/// An index on exactly the child key columns that can find the child rows of
-/// a parent key: its key columns must compare with the parent key's
-/// collations, otherwise a seek would miss or wrongly find child rows. A
-/// partial index cannot find them all, because it has no entries for the
-/// child rows that fail its WHERE clause.
-pub(super) fn child_index_for_fk(
+/// Find a full column index whose leading columns cover the child key, and
+/// return the parent-key register offsets in index order. Equality constrains
+/// every key column, so their order in the index need not match the FK.
+fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
-) -> Option<Arc<Index>> {
-    let child_cols = &fk_ref.fk.child_columns;
+) -> Option<(Arc<Index>, Vec<usize>)> {
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
-            .find(|ix| {
-                ix.where_clause.is_none()
-                    && ix.columns.len() == child_cols.len()
-                    && ix
-                        .columns
+            .find_map(|ix| {
+                if ix.where_clause.is_some()
+                    || ix.index_method.is_some()
+                    || ix.columns.iter().any(|ic| ic.expression().is_some())
+                {
+                    return None;
+                }
+                let prefix = ix.columns.get(..fk_ref.child_pos.len())?;
+                let mut order = Vec::with_capacity(prefix.len());
+                for ic in prefix {
+                    let key_pos = fk_ref
+                        .child_pos
                         .iter()
-                        .zip(child_cols.iter())
-                        .zip(fk_ref.parent_collations.iter())
-                        .all(|((ic, cc), collation)| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                &ic.name,
-                                cc,
-                            ) && ic.collation == *collation
-                        })
+                        .position(|&pos| pos == ic.pos_in_table)?;
+                    if order.contains(&key_pos)
+                        || ic.collation != fk_ref.parent_collations[key_pos]
+                        || !fk_ref.child_table.columns()[ic.pos_in_table]
+                            .affinity()
+                            .index_affinity_ok(fk_ref.key_affinities[key_pos])
+                    {
+                        return None;
+                    }
+                    order.push(key_pos);
+                }
+                Some((ix.clone(), order))
             })
-            .cloned()
     })
 }
 
@@ -2268,9 +2280,14 @@ where
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
+    if let Some((idx, key_order)) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
-        let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
+        let probe = copy_with_affinity(
+            program,
+            parent_key_start,
+            &key_order,
+            &fk_ref.key_affinities,
+        );
         index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
     } else {
         table_scan_match_any(

@@ -5633,3 +5633,101 @@ fn conflict_names_the_index_of_sqlite_after_reopen(tmp_db: TempDatabase) {
         );
     }
 }
+
+// Use a rowid delete with no action subprogram, so any range seek is the
+// reference check, not the parent lookup or an ON DELETE action.
+#[turso_macros::test]
+fn test_fk_parent_delete_prefix_plan(tmp_db: TempDatabase) {
+    use rusqlite::types::Value::Text;
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "PRAGMA foreign_keys=ON",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b INT, UNIQUE(a,b))",
+        "CREATE TABLE pk_child(pid INT REFERENCES p(id), seq INT, PRIMARY KEY(pid,seq))",
+        "CREATE TABLE c(a TEXT COLLATE NOCASE, b INT, seq INT, FOREIGN KEY(a,b) REFERENCES p(a,b))",
+        "CREATE INDEX partial_key ON c(a,b,seq) WHERE seq > 0",
+        "CREATE INDEX wrong_collation ON c(a COLLATE BINARY,b,seq)",
+        "CREATE INDEX expression_key ON c(a,b,seq+1)",
+        "CREATE TABLE self_ref(id INTEGER PRIMARY KEY, pid INT REFERENCES self_ref(id), seq INT)",
+        "INSERT INTO self_ref VALUES (1,1,0)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    let shape = |table: &str| {
+        let rows = limbo_exec_rows(&conn, &format!("EXPLAIN DELETE FROM {table} WHERE rowid=1"));
+        let has = |opcode| {
+            rows.iter()
+                .any(|r| matches!(&r[1], Text(op) if op == opcode))
+        };
+        (has("SeekGE"), has("Rewind"))
+    };
+    assert_eq!(
+        shape("p"),
+        (true, true),
+        "autoindex seeks, unusable indexes walk"
+    );
+    conn.execute("CREATE INDEX child_prefix ON c(a,b,seq)")
+        .unwrap();
+    assert_eq!(shape("p"), (true, false), "both foreign keys seek");
+    conn.execute("DROP INDEX child_prefix").unwrap();
+    conn.execute("CREATE INDEX duplicate_key_column ON c(a,a,seq)")
+        .unwrap();
+    assert_eq!(shape("p"), (true, true), "a repeated column is not a key");
+    conn.execute("CREATE INDEX reverse_prefix ON c(b,a,seq)")
+        .unwrap();
+    assert_eq!(shape("p"), (true, false), "a reversed key prefix seeks");
+
+    assert_eq!(shape("self_ref"), (false, true));
+    conn.execute("CREATE INDEX self_prefix ON self_ref(pid,seq)")
+        .unwrap();
+    assert_eq!(shape("self_ref"), (true, false));
+    conn.execute("DELETE FROM self_ref WHERE rowid=1").unwrap();
+}
+
+#[turso_macros::test]
+fn test_fk_parent_delete_prefix_counts(tmp_db: TempDatabase) {
+    use rusqlite::types::Value::Integer;
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys=ON").unwrap();
+    for action in ["NO ACTION", "RESTRICT", "CASCADE"] {
+        for index in [
+            "",
+            "CREATE INDEX child_key ON c(a,b,seq)",
+            "CREATE INDEX child_key ON c(b,a,seq)",
+        ] {
+            for sql in [
+                "CREATE TABLE p(a TEXT COLLATE NOCASE, b INT, PRIMARY KEY(a,b))",
+                &format!(
+                    "CREATE TABLE c(a TEXT COLLATE NOCASE, b INT, seq INT, FOREIGN KEY(a,b) REFERENCES p(a,b) ON DELETE {action})"
+                ),
+                "INSERT INTO p VALUES ('a',1),('b',2)",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            if !index.is_empty() {
+                conn.execute(index).unwrap();
+            }
+            conn.execute("INSERT INTO c VALUES ('A',1,0),('a',1,1),('a',NULL,2),('b',2,3)")
+                .unwrap();
+            let delete = "DELETE FROM p WHERE rowid=1";
+            if action == "CASCADE" {
+                conn.execute(delete).unwrap();
+            } else {
+                for seq in 0..2 {
+                    let err = conn.execute(delete).unwrap_err();
+                    assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
+                    conn.execute(format!("DELETE FROM c WHERE seq={seq}"))
+                        .unwrap();
+                }
+                conn.execute(delete).unwrap();
+            }
+            assert_eq!(
+                limbo_exec_rows(&conn, "SELECT seq FROM c ORDER BY seq"),
+                vec![vec![Integer(2)], vec![Integer(3)]]
+            );
+            conn.execute("DROP TABLE c").unwrap();
+            conn.execute("DROP TABLE p").unwrap();
+        }
+    }
+}
