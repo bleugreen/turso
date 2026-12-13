@@ -6420,7 +6420,7 @@ mod tests {
                         select: OneSelect::Select {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
-                                Box::new(Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()))),
+                                Box::new(Expr::Parameter(Parameter::numbered(1u32.try_into().unwrap()))),
                                 None,
                             )],
                             from: None,

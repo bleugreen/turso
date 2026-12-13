@@ -7,6 +7,13 @@ use crate::TableInternalId;
 
 /// Context to be used in ToSqlString
 pub trait ToSqlContext {
+    /// Write anonymous `?` parameters with their slot number, as `?N`, so a
+    /// detached or reordered expression keeps its bindings. A context that
+    /// writes bare `?` must check that print order matches slot order.
+    fn number_anonymous_parameters(&self) -> bool {
+        true
+    }
+
     /// Optionally restores trivia to freshly rendered, unbound expression SQL.
     /// The formatter must validate the retained spelling against the rendering.
     fn implicit_spelling(&self) -> Option<fn(&str, &str) -> Option<String>> {
@@ -1207,6 +1214,7 @@ impl WriteSql for Expr {
             }
             Self::Parameter(parameter) => match &parameter.kind {
                 ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous if !context.number_anonymous_parameters() => s.text("?"),
                 ParameterKind::Anonymous
                 | ParameterKind::Numbered
                 | ParameterKind::CallerColumn { .. } => {
@@ -1673,18 +1681,24 @@ fn write_expression_name<C: ToSqlContext>(
 /// needs no table or column names; a concrete type also keeps subqueries
 /// from instantiating the formatter for ever deeper wrapper types.
 struct ReferenceSpelling {
+    number_anonymous_parameters: bool,
     bare_fallback_keywords: bool,
 }
 
 impl ReferenceSpelling {
     fn of<C: ToSqlContext>(context: &C) -> Self {
         Self {
+            number_anonymous_parameters: context.number_anonymous_parameters(),
             bare_fallback_keywords: context.bare_fallback_keywords(),
         }
     }
 }
 
 impl ToSqlContext for ReferenceSpelling {
+    fn number_anonymous_parameters(&self) -> bool {
+        self.number_anonymous_parameters
+    }
+
     fn bare_fallback_keywords(&self) -> bool {
         self.bare_fallback_keywords
     }

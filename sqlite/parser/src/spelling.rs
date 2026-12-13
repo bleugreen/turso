@@ -8,6 +8,12 @@ use crate::{lexer::Lexer, parser::Parser, token::TokenType};
 struct PreserveSpelling;
 
 impl ToSqlContext for PreserveSpelling {
+    // Bare markers renumber by position on reparse; the reparse-and-compare
+    // gate rejects any command whose print order differs from slot order.
+    fn number_anonymous_parameters(&self) -> bool {
+        false
+    }
+
     fn implicit_spelling(&self) -> Option<fn(&str, &str) -> Option<String>> {
         Some(restore_whitespace)
     }
@@ -109,6 +115,37 @@ mod tests {
             r#"SELECT action, "action", replace(s,'a','b') FROM t WHERE key = 1 AND replace (*) = 0;"#
         );
         assert_eq!(parse(&checked), cmd);
+    }
+
+    #[test]
+    fn markers_are_bare_only_when_checked() {
+        let cmd = parse("SELECT ?, ?5, ?, :p, ?, :p, ?1 UNION ALL SELECT ?, ?12, ?, :p");
+        assert_eq!(
+            cmd.to_string(),
+            "SELECT ?1, ?5, ?6, :p, ?8, :p, ?1 UNION ALL SELECT ?9, ?12, ?13, :p;"
+        );
+        let checked = render_with_implicit_spelling(&cmd).unwrap();
+        assert_eq!(
+            checked,
+            "SELECT ?, ?5, ?, :p, ?, :p, ?1 UNION ALL SELECT ?, ?12, ?, :p;"
+        );
+        assert_eq!(parse(&checked), cmd);
+    }
+
+    #[test]
+    fn checked_markers_reject_reordered_slots() {
+        // The AST keeps `LIMIT a, b` as limit b, offset a, and prints it as
+        // `LIMIT b OFFSET a`, which reverses the anonymous slot order.
+        let cmd = parse("SELECT 1 LIMIT ?, ?");
+        assert_eq!(cmd.to_string(), "SELECT 1 LIMIT ?2 OFFSET ?1;");
+        assert!(render_with_implicit_spelling(&cmd).is_none());
+
+        let exact = parse("SELECT 1 LIMIT ?2 OFFSET ?1");
+        assert_eq!(exact.to_string(), "SELECT 1 LIMIT ?2 OFFSET ?1;");
+        assert_eq!(
+            render_with_implicit_spelling(&exact).as_deref(),
+            Some("SELECT 1 LIMIT ?2 OFFSET ?1;")
+        );
     }
 
     #[test]
