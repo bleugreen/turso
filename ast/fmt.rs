@@ -7,6 +7,18 @@ use crate::TableInternalId;
 
 /// Context to be used in ToSqlString
 pub trait ToSqlContext {
+    /// Optionally restores trivia to freshly rendered, unbound expression SQL.
+    /// The formatter must validate the retained spelling against the rendering.
+    fn implicit_spelling(&self) -> Option<fn(&str, &str) -> Option<String>> {
+        None
+    }
+
+    /// Write `action` and `key` names, and the `replace` function name, bare
+    /// in the expression positions where SQLite accepts these fallback keywords.
+    fn bare_fallback_keywords(&self) -> bool {
+        false
+    }
+
     /// Given an id, get the table name
     /// First Option indicates whether the table exists
     ///
@@ -1028,7 +1040,7 @@ impl WriteSql for Expr {
                 filter_over,
                 schema_expr: _,
             } => {
-                name.write_sql(s, context)?;
+                write_expression_name(name, s, context, &["replace"])?;
                 s.punct("(")?;
                 if let Some(distinctness) = distinctness {
                     distinctness.write_sql(s, context)?;
@@ -1059,7 +1071,7 @@ impl WriteSql for Expr {
                 filter_over,
                 schema_expr: _,
             } => {
-                name.write_sql(s, context)?;
+                write_expression_name(name, s, context, &["replace"])?;
                 s.punct("(")?;
                 s.punct("*")?;
                 s.punct(")")?;
@@ -1073,7 +1085,7 @@ impl WriteSql for Expr {
                 comma(columns, s, context)?;
                 s.punct(")")
             }
-            Self::Id(id) => id.write_sql(s, context),
+            Self::Id(id) => write_expression_name(id, s, context, &["action", "key"]),
             Self::Column { table, column, .. } => {
                 let (tbl_name, col_name) = context.get_table_and_column_names(*table, *column);
                 s.text(tbl_name.as_ref())?;
@@ -1153,7 +1165,7 @@ impl WriteSql for Expr {
                 comma(args, s, context)?;
                 s.punct(")")
             }
-            Self::Name(name) => name.write_sql(s, context),
+            Self::Name(name) => write_expression_name(name, s, context, &["action", "key"]),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
                 s.keyword("NOTNULL")
@@ -1445,6 +1457,16 @@ impl WriteSql for ResultColumn {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
         match self {
             Self::Expr(expr, alias) => {
+                if let (Some(restore), Some(As::ImplicitColumnName(name))) =
+                    (context.implicit_spelling(), alias)
+                {
+                    // The reference rendering must not consult retained source.
+                    let reference = ReferenceSpelling::of(context);
+                    let rendered = expr.displayer(&reference).to_string();
+                    if let Some(spelled) = restore(&rendered, name.as_str()) {
+                        return s.text(&spelled);
+                    }
+                }
                 expr.write_sql(s, context)?;
                 if let Some(alias) = alias {
                     alias.write_sql(s, context)?;
@@ -1622,6 +1644,49 @@ impl_display_for_write_sql!(Name);
 impl WriteSql for Name {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _: &C) -> fmt::Result {
         s.text(&self.as_ident())
+    }
+}
+
+// General-purpose identifier quoting stays conservative; only contexts that
+// opt in write these fallback keywords bare, and only where SQLite takes them.
+fn write_expression_name<C: ToSqlContext>(
+    name: &Name,
+    s: &mut SqlWriter<'_>,
+    context: &C,
+    bare: &[&str],
+) -> fmt::Result {
+    let value = name.as_str();
+    if context.bare_fallback_keywords()
+        && !name.quoted()
+        && bare
+            .iter()
+            .any(|keyword| value.eq_ignore_ascii_case(keyword))
+    {
+        s.text(value)
+    } else {
+        name.write_sql(s, context)
+    }
+}
+
+/// The spelling choices of a context, without retained implicit spelling.
+/// Implicit spelling serves unbound parser ASTs, so the reference rendering
+/// needs no table or column names; a concrete type also keeps subqueries
+/// from instantiating the formatter for ever deeper wrapper types.
+struct ReferenceSpelling {
+    bare_fallback_keywords: bool,
+}
+
+impl ReferenceSpelling {
+    fn of<C: ToSqlContext>(context: &C) -> Self {
+        Self {
+            bare_fallback_keywords: context.bare_fallback_keywords(),
+        }
+    }
+}
+
+impl ToSqlContext for ReferenceSpelling {
+    fn bare_fallback_keywords(&self) -> bool {
+        self.bare_fallback_keywords
     }
 }
 
