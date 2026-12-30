@@ -8007,15 +8007,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             && tx.header.read().schema_cookie.get() != global_schema_cookie
     }
 
-    /// Whether a transaction other than `tx_id` is `Preparing` (it will eventually
-    /// commit), or is `Committed` after `tx_id`'s begin timestamp but may not have
-    /// raised `last_committed_tx_ts` yet.
+    /// Whether a transaction other than `tx_id` is `Preparing` with changes to publish
+    /// (it will eventually commit), or is `Committed` after `tx_id`'s begin timestamp
+    /// but may not have raised `last_committed_tx_ts` yet.
     fn has_committing_tx_other_than(&self, tx_id: TxID) -> bool {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
         self.txs.iter().any(|entry| {
             *entry.key() != tx_id
                 && match entry.value().state.load() {
-                    TransactionState::Preparing(_) => true,
+                    // A read-only commit publishes nothing. It can sit here waiting on a
+                    // commit dependency, and the writer it waits for is counted itself.
+                    TransactionState::Preparing(_) => {
+                        let tx = entry.value();
+                        !tx.write_set.lock().is_empty() || tx.header_dirty.load(Ordering::Acquire)
+                    }
                     TransactionState::Committed(end_ts) => {
                         begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
                     }

@@ -4636,3 +4636,72 @@ fn test_abandoned_group_waiter_notifies_committed_dependents() {
     }
     commit_tx(mv_store.clone(), &conn_c, tx_c).unwrap();
 }
+
+/// A reader parked on a commit dependency has nothing to publish, so once the
+/// writer it waited for is done it must not keep an exclusive transaction out.
+/// Nothing polls the reader here, as when its task's thread is blocked.
+#[test]
+fn test_parked_read_only_commit_does_not_refuse_exclusive_tx() {
+    let db = MvccTestDbNoConn::new();
+    let mv_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let writer_conn = db.connect();
+    let writer_tx_id = commit_dep_begin_preparing_writer(&mv_store, &writer_conn, "from_writer");
+
+    let reader_conn = db.connect();
+    let reader_tx_id = mv_store.begin_tx(reader_conn.pager.load().clone()).unwrap();
+    assert_eq!(
+        mv_store.read(reader_tx_id, &commit_dep_row_id(1)).unwrap(),
+        Some(commit_dep_row(1, "from_writer"))
+    );
+    let mut reader_commit = mv_store
+        .commit_tx(reader_tx_id, &reader_conn, crate::MAIN_DB_ID)
+        .unwrap();
+    assert!(matches!(
+        reader_commit.step(&mv_store).unwrap(),
+        IOResult::IO(_)
+    ));
+
+    let exclusive_conn = db.connect();
+    let begin_exclusive = || {
+        mv_store.begin_exclusive_tx(
+            exclusive_conn.pager.load().clone(),
+            None,
+            &exclusive_conn,
+            None,
+        )
+    };
+    assert!(
+        matches!(begin_exclusive(), Err(LimboError::Busy)),
+        "a preparing writer must still refuse an exclusive transaction"
+    );
+
+    commit_dep_finish_writer_commit(&mv_store, writer_tx_id);
+    mv_store.remove_tx(writer_tx_id);
+    assert!(matches!(
+        mv_store
+            .txs
+            .get(&reader_tx_id)
+            .unwrap()
+            .value()
+            .state
+            .load(),
+        TransactionState::Preparing(_)
+    ));
+
+    let exclusive_tx_id =
+        begin_exclusive().expect("a parked reader must not refuse an exclusive transaction");
+
+    // The reader can still finish while the exclusive transaction is open.
+    loop {
+        match reader_commit.step(&mv_store).unwrap() {
+            IOResult::Done(()) => break,
+            IOResult::IO(_) => {}
+        }
+    }
+    mv_store
+        .insert(exclusive_tx_id, commit_dep_row(2, "from_exclusive"))
+        .unwrap();
+    commit_tx(mv_store.clone(), &exclusive_conn, exclusive_tx_id).unwrap();
+}
